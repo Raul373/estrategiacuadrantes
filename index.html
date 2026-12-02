@@ -1,0 +1,1008 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Simulación de Cuadrantes (A, B, C, D)</title>
+  <!-- Tailwind CSS para diseño responsivo y minimalista -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Fuente Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+    }
+  </style>
+</head>
+<body class="bg-white text-slate-900 min-h-screen flex flex-col items-center justify-center p-4 sm:p-6 selection:bg-slate-900 selection:text-white">
+
+  <!-- Contenedor Central Minimalista -->
+  <main class="w-full max-w-[560px] flex flex-col items-center gap-6">
+
+    <!-- Contenedor Cuadrado Responsivo del Canvas -->
+    <div id="canvas-wrapper" class="relative w-full aspect-square bg-white rounded-2xl border border-slate-200 shadow-sm p-2 flex items-center justify-center">
+      <canvas id="simCanvas" class="w-full h-full block rounded-xl"></canvas>
+
+      <!-- Aviso minimalista de captura -->
+      <div id="capture-overlay" class="hidden absolute inset-0 bg-white/85 backdrop-blur-xs rounded-2xl flex flex-col items-center justify-center p-6 text-center transition-all duration-300">
+        <span class="inline-block px-3 py-1 rounded-full bg-slate-100 text-slate-600 text-xs font-medium mb-2">
+          Simulación finalizada
+        </span>
+        <h2 class="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight mb-1.5">
+          ¡Objetivo Capturado!
+        </h2>
+        <p id="capture-message" class="text-slate-600 text-sm max-w-xs">
+          El agente Alpha interceptó al objetivo rojo.
+        </p>
+      </div>
+    </div>
+
+    <!-- Únicamente los dos botones solicitados -->
+    <div class="w-full grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <button id="btn-start" class="w-full py-3.5 px-5 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-medium text-sm transition cursor-pointer">
+        Iniciar simulación
+      </button>
+
+      <button id="btn-reset" class="w-full py-3.5 px-5 rounded-xl bg-white hover:bg-slate-50 active:scale-[0.99] border border-slate-300 text-slate-800 font-medium text-sm transition cursor-pointer">
+        Reiniciar Simulación
+      </button>
+    </div>
+
+  </main>
+
+  <script>
+    /**
+     * SIMULACIÓN TÁCTICA DE CUADRANTES (A, B, C, D)
+     * - 1 Punto Rojo (Objetivo) inicia exactamente en el centro.
+     * - 5 Puntos Neutrales inician dispersos al azar.
+     * - Al presionar "Iniciar simulación":
+     *   1) El punto más cercano al Rojo se convierte en Alpha (Azul) y lo persigue.
+     *   2) Los 4 puntos restantes se convierten en Beta (Amarillos) y se asignan
+     *      óptimamente a las 4 esquinas exteriores (A, B, C, D) formando un cerco,
+     *      moviéndose en "L" sobre su línea cuando el punto rojo pisa su cuadrante.
+     */
+
+    (function () {
+      // Referencias del DOM
+      const canvas = document.getElementById('simCanvas');
+      const ctx = canvas.getContext('2d');
+
+      const btnStart = document.getElementById('btn-start');
+      const btnReset = document.getElementById('btn-reset');
+      const captureOverlay = document.getElementById('capture-overlay');
+      const captureMessage = document.getElementById('capture-message');
+
+      // Dimensiones lógicas normalizadas (0 a 1000)
+      const WORLD_SIZE = 1000;
+      const BOARD_MARGIN = 36;
+      const BOARD_MIN = BOARD_MARGIN;
+      const BOARD_MAX = WORLD_SIZE - BOARD_MARGIN;
+      const BOARD_CENTER = WORLD_SIZE / 2;
+
+      // Radios de los puntos en unidades del mundo
+      const RED_RADIUS = 19;
+      const AGENT_RADIUS = 17;
+
+      // Estado de la simulación
+      let simState = 'IDLE'; // 'IDLE' | 'RUNNING' | 'CAPTURED'
+      let elapsedTime = 0;
+      const speedMultiplier = 0.4; // Velocidad más baja configurada
+      const shrinkFenceEnabled = true;
+      let fenceContractFactor = 0;
+      let lastTimestamp = null;
+      let animationFrameId = null;
+
+      // Entidades de la simulación
+      let redTarget = null;
+      let agents = [];
+      let particles = [];
+
+      // Las 4 esquinas exteriores de los cuadrantes A, B, C, D
+      const CORNERS = [
+        { id: 'A', x: BOARD_MIN + 14, y: BOARD_MIN + 14 },
+        { id: 'B', x: BOARD_MAX - 14, y: BOARD_MIN + 14 },
+        { id: 'D', x: BOARD_MAX - 14, y: BOARD_MAX - 14 },
+        { id: 'C', x: BOARD_MIN + 14, y: BOARD_MAX - 14 }
+      ];
+
+      // Offscreen canvas para cachear el mapa detallado de Plaza de Armas
+      const mapOffscreen = document.createElement('canvas');
+      mapOffscreen.width = WORLD_SIZE;
+      mapOffscreen.height = WORLD_SIZE;
+      let mapReady = false;
+
+      /**
+       * Dibuja en un canvas fuera de pantalla el mapa urbano de Plaza de Armas
+       * (Querétaro) centrado exactamente en (BOARD_CENTER, BOARD_CENTER)
+       * reproduciendo las calles, áreas verdes y puntos de referencia de la imagen.
+       */
+      function buildPlazaDeArmasMap() {
+        const mctx = mapOffscreen.getContext('2d');
+
+        // 1. Fondo base beige/gris claro de manzanas urbanas (estilo Google Maps)
+        mctx.fillStyle = '#f2efe9';
+        mctx.fillRect(0, 0, WORLD_SIZE, WORLD_SIZE);
+
+        // 2. Bloques de edificios ligeramente más oscuros para dar textura urbana
+        mctx.fillStyle = '#e6e2d8';
+        const buildingBlocks = [
+          [70, 55, 290, 220], [520, 45, 240, 210], [800, 55, 160, 230],
+          [85, 315, 310, 260], [575, 265, 250, 250], [855, 255, 110, 280],
+          [115, 620, 320, 210], [490, 620, 330, 175], [855, 580, 110, 220],
+          [150, 860, 280, 110], [500, 830, 340, 140]
+        ];
+        buildingBlocks.forEach(([bx, by, bw, bh]) => {
+          mctx.beginPath();
+          mctx.roundRect(bx, by, bw, bh, 8);
+          mctx.fill();
+        });
+
+        // 3. Áreas verdes (Jardín Zenea a la izquierda y Plaza de Armas en el centro exacto)
+        // Jardín Zenea (borde izquierdo)
+        mctx.fillStyle = '#cde8d2';
+        mctx.beginPath();
+        mctx.moveTo(0, 360);
+        mctx.lineTo(65, 345);
+        mctx.lineTo(118, 635);
+        mctx.lineTo(0, 665);
+        mctx.closePath();
+        mctx.fill();
+
+        // Cuadrícula interna del Jardín Zenea
+        mctx.strokeStyle = '#9ecaa7';
+        mctx.lineWidth = 2;
+        mctx.beginPath();
+        mctx.moveTo(0, 460); mctx.lineTo(84, 442);
+        mctx.moveTo(0, 560); mctx.lineTo(101, 540);
+        mctx.moveTo(35, 352); mctx.lineTo(75, 645);
+        mctx.stroke();
+
+        // Plaza de Armas (Polígono central centrado exactamente en 500, 500)
+        const plazaPoly = [
+          [432, 378],
+          [518, 355],
+          [582, 578],
+          [498, 635]
+        ];
+
+        mctx.fillStyle = '#ffffff';
+        mctx.beginPath();
+        plazaPoly.forEach(([px, py], idx) => {
+          if (idx === 0) mctx.moveTo(px, py);
+          else mctx.lineTo(px, py);
+        });
+        mctx.closePath();
+        mctx.fill();
+
+        // Jardines interiores de Plaza de Armas
+        mctx.fillStyle = '#cde8d2';
+        mctx.beginPath();
+        mctx.moveTo(452, 438);
+        mctx.lineTo(525, 412);
+        mctx.lineTo(570, 570);
+        mctx.lineTo(504, 616);
+        mctx.closePath();
+        mctx.fill();
+
+        // Andadores interiores blancos en X y diagonal de Plaza de Armas
+        mctx.strokeStyle = '#ffffff';
+        mctx.lineWidth = 5;
+        mctx.beginPath();
+        mctx.moveTo(452, 438); mctx.lineTo(570, 570);
+        mctx.moveTo(525, 412); mctx.lineTo(504, 616);
+        mctx.moveTo(476, 525); mctx.lineTo(548, 492);
+        mctx.stroke();
+
+        // Borde punteado rojo característico de Plaza de Armas (como en la imagen)
+        mctx.save();
+        mctx.strokeStyle = '#e14b4b';
+        mctx.lineWidth = 3;
+        mctx.setLineDash([4, 5]);
+        mctx.beginPath();
+        mctx.moveTo(427, 372);
+        mctx.lineTo(522, 347);
+        mctx.lineTo(589, 581);
+        mctx.lineTo(494, 642);
+        mctx.closePath();
+        mctx.stroke();
+        mctx.restore();
+
+        // 4. Red vial principal (Bordes de calle + relleno gris claro)
+        function drawRoad(points, width, isPedestrian = false) {
+          mctx.save();
+          mctx.lineCap = 'round';
+          mctx.lineJoin = 'round';
+          if (!isPedestrian) {
+            mctx.strokeStyle = '#d3d7de';
+            mctx.lineWidth = width + 4;
+            mctx.beginPath();
+            points.forEach(([x, y], i) => (i === 0 ? mctx.moveTo(x, y) : mctx.lineTo(x, y)));
+            mctx.stroke();
+
+            mctx.strokeStyle = '#dfe3e8';
+            mctx.lineWidth = width;
+            mctx.beginPath();
+            points.forEach(([x, y], i) => (i === 0 ? mctx.moveTo(x, y) : mctx.lineTo(x, y)));
+            mctx.stroke();
+          } else {
+            mctx.strokeStyle = '#b7d4c0';
+            mctx.lineWidth = 4;
+            mctx.beginPath();
+            points.forEach(([x, y], i) => (i === 0 ? mctx.moveTo(x, y) : mctx.lineTo(x, y)));
+            mctx.stroke();
+          }
+          mctx.restore();
+        }
+
+        // C. Corregidora Sur (izquierda)
+        drawRoad([[25, 0], [175, 1000]], 28);
+        // Calle Pasteur Nte. y Av. Luis Pasteur Sur (pasa junto a Plaza de Armas)
+        drawRoad([[375, 0], [492, 342], [528, 360], [605, 605], [765, 1000]], 24);
+        // Guillermo Prieto
+        drawRoad([[535, 0], [615, 290]], 16);
+        // Calle lateral derecha (Allende / Juárez)
+        drawRoad([[775, 0], [885, 1000]], 24);
+        // C. 16 de Septiembre
+        drawRoad([[55, 275], [420, 125]], 14);
+        // C. 5 de Mayo (arriba de Plaza de Armas hacia la derecha)
+        drawRoad([[528, 352], [1000, 175]], 24);
+        // And. 5 de Mayo (peatonal verde a la izquierda de Plaza de Armas)
+        drawRoad([[68, 468], [265, 425], [325, 438], [435, 382]], 5, true);
+        // And. Libertad (peatonal verde abajo)
+        drawRoad([[135, 818], [455, 675], [595, 608], [840, 520]], 5, true);
+        // Calle Vergara Sur
+        drawRoad([[320, 625], [408, 1000]], 14);
+        // C. Independencia (abajo)
+        drawRoad([[360, 1000], [635, 845], [1000, 665]], 24);
+
+        // 5. Etiquetas de calles y lugares de interés (idénticos a la imagen)
+        mctx.save();
+        mctx.fillStyle = '#4b5563';
+        mctx.font = '600 17px Inter, sans-serif';
+        mctx.textAlign = 'center';
+        mctx.textBaseline = 'middle';
+
+        // Plaza de Armas (etiqueta central)
+        mctx.fillStyle = '#374151';
+        mctx.font = '600 19px Inter, sans-serif';
+        mctx.fillText('Plaza de', 498, 486);
+        mctx.fillText('Armas', 498, 509);
+
+        // Nombres de calles rotados
+        function drawRotatedLabel(text, x, y, angleDeg, color = '#4b5563', size = 16) {
+          mctx.save();
+          mctx.translate(x, y);
+          mctx.rotate((angleDeg * Math.PI) / 180);
+          mctx.fillStyle = color;
+          mctx.font = `600 ${size}px Inter, sans-serif`;
+          mctx.textAlign = 'center';
+          mctx.fillText(text, 0, 0);
+          mctx.restore();
+        }
+
+        drawRotatedLabel('Calle Pasteur Nte.', 432, 165, 70);
+        drawRotatedLabel('Av. Luis Pasteur Sur', 568, 485, 71);
+        drawRotatedLabel('Av. Luis Pasteur Sur', 715, 875, 67);
+        drawRotatedLabel('C. 5 de Mayo', 610, 318, -20);
+        drawRotatedLabel('And. 5 de Mayo', 432, 388, -28, '#374151', 15);
+        drawRotatedLabel('And. 5 de Mayo', 145, 450, -13, '#374151', 15);
+        drawRotatedLabel('C. 16 de Septiembre', 210, 210, -22, '#4b5563', 14);
+        drawRotatedLabel('C. Corregidora Sur', 150, 860, 81);
+        drawRotatedLabel('C. Independencia', 535, 902, -30);
+        drawRotatedLabel('And. Libertad', 670, 580, -21, '#4b5563', 14);
+        drawRotatedLabel('And. Libertad', 255, 765, -24, '#4b5563', 14);
+        drawRotatedLabel('Calle Vergara Sur', 368, 825, 77, '#4b5563', 14);
+
+        // Puntos de interés (POIs)
+        function drawPOI(x, y, bgColor, title, subtitle, align = 'left') {
+          // Círculo icono
+          mctx.beginPath();
+          mctx.arc(x, y, 13, 0, Math.PI * 2);
+          mctx.fillStyle = bgColor;
+          mctx.fill();
+          mctx.lineWidth = 2;
+          mctx.strokeStyle = '#ffffff';
+          mctx.stroke();
+
+          // Punto blanco interior
+          mctx.beginPath();
+          mctx.arc(x, y, 4, 0, Math.PI * 2);
+          mctx.fillStyle = '#ffffff';
+          mctx.fill();
+
+          // Texto
+          mctx.textAlign = align;
+          const tx = align === 'left' ? x + 19 : x - 19;
+          mctx.fillStyle = bgColor;
+          mctx.font = '600 16px Inter, sans-serif';
+          mctx.fillText(title, tx, y - (subtitle ? 5 : 0));
+
+          if (subtitle) {
+            mctx.fillStyle = '#6b7280';
+            mctx.font = '400 13px Inter, sans-serif';
+            mctx.fillText(subtitle, tx, y + 13);
+          }
+        }
+
+        drawPOI(165, 505, '#64748b', 'Templo de San', 'Francisco de Asís', 'left');
+        drawPOI(155, 625, '#8b5cf6', 'Museo Regional', 'de Querétaro', 'left');
+        drawPOI(495, 635, '#9333ea', 'Galería Libertad', '', 'right');
+        drawPOI(635, 645, '#8b5cf6', 'La Zacatecana', 'Casa Museo', 'left');
+        drawPOI(645, 225, '#f59e0b', 'Alquimia Bar', '', 'left');
+
+        mctx.restore();
+        mapReady = true;
+      }
+
+      function dist(a, b) {
+        return Math.hypot(a.x - b.x, a.y - b.y);
+      }
+
+      function clamp(val, min, max) {
+        return Math.max(min, Math.min(max, val));
+      }
+
+      function getQuadrantLabel(x, y) {
+        const threshold = 14;
+        if (Math.abs(x - BOARD_CENTER) < threshold && Math.abs(y - BOARD_CENTER) < threshold) {
+          return 'CENTRO';
+        }
+        const isLeft = x < BOARD_CENTER;
+        const isTop = y < BOARD_CENTER;
+        if (isTop && isLeft) return 'A';
+        if (isTop && !isLeft) return 'B';
+        if (!isTop && isLeft) return 'C';
+        return 'D';
+      }
+
+      function resetSimulation() {
+        simState = 'IDLE';
+        elapsedTime = 0;
+        fenceContractFactor = 0;
+        lastTimestamp = null;
+        particles = [];
+
+        captureOverlay.classList.add('hidden');
+        btnStart.disabled = false;
+        btnStart.classList.remove('opacity-40', 'cursor-not-allowed');
+
+        // Punto rojo parte exactamente desde "Plaza de Armas" (centro de los 4 cuadrantes)
+        const randomInitialAngle = Math.random() * Math.PI * 2;
+        redTarget = {
+          x: BOARD_CENTER,
+          y: BOARD_CENTER,
+          vx: Math.cos(randomInitialAngle) * 55,
+          vy: Math.sin(randomInitialAngle) * 55,
+          wanderAngle: randomInitialAngle,
+          trail: []
+        };
+
+        // Generar 5 puntos neutrales dispersos aleatoriamente sin solaparse
+        agents = [];
+        const minSeparationFromCenter = 85;
+        const minSeparationBetweenAgents = 75;
+
+        for (let i = 0; i < 5; i++) {
+          let candidate = null;
+          let attempts = 0;
+          while (attempts < 200) {
+            attempts++;
+            const rx = BOARD_MIN + 45 + Math.random() * (BOARD_MAX - BOARD_MIN - 90);
+            const ry = BOARD_MIN + 45 + Math.random() * (BOARD_MAX - BOARD_MIN - 90);
+            const pos = { x: rx, y: ry };
+
+            if (dist(pos, redTarget) < minSeparationFromCenter) continue;
+            const tooClose = agents.some(ag => dist(pos, ag) < minSeparationBetweenAgents);
+            if (tooClose) continue;
+
+            candidate = pos;
+            break;
+          }
+
+          if (!candidate) {
+            const fallbackAngle = (i / 5) * Math.PI * 2;
+            candidate = {
+              x: BOARD_CENTER + Math.cos(fallbackAngle) * 180,
+              y: BOARD_CENTER + Math.sin(fallbackAngle) * 180
+            };
+          }
+
+          agents.push({
+            id: i + 1,
+            x: candidate.x,
+            y: candidate.y,
+            vx: 0,
+            vy: 0,
+            role: 'NEUTRAL',
+            assignedCorner: null,
+            cornerReached: false
+          });
+        }
+      }
+
+      function assignAlphaAndBetaRoles() {
+        let minDistance = Infinity;
+        let alphaAgent = null;
+
+        agents.forEach(ag => {
+          const d = dist(ag, redTarget);
+          if (d < minDistance) {
+            minDistance = d;
+            alphaAgent = ag;
+          }
+        });
+
+        alphaAgent.role = 'ALPHA';
+        const betaAgents = agents.filter(ag => ag !== alphaAgent);
+
+        const permutations = [
+          [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
+          [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
+          [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
+          [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0]
+        ];
+
+        let bestCost = Infinity;
+        let bestPerm = permutations[0];
+
+        permutations.forEach(perm => {
+          let cost = 0;
+          for (let i = 0; i < 4; i++) {
+            cost += dist(betaAgents[i], CORNERS[perm[i]]);
+          }
+          if (cost < bestCost) {
+            bestCost = cost;
+            bestPerm = perm;
+          }
+        });
+
+        for (let i = 0; i < 4; i++) {
+          betaAgents[i].role = 'BETA';
+          betaAgents[i].assignedCorner = CORNERS[bestPerm[i]];
+          betaAgents[i].cornerReached = false;
+        }
+
+        particles.push({
+          x: alphaAgent.x,
+          y: alphaAgent.y,
+          radius: AGENT_RADIUS,
+          maxRadius: 65,
+          alpha: 0.9,
+          color: '37, 99, 235'
+        });
+      }
+
+      function updateSimulation(dt) {
+        if (simState !== 'RUNNING') return;
+
+        const effectiveDt = dt * speedMultiplier;
+        elapsedTime += effectiveDt;
+
+        const alpha = agents.find(a => a.role === 'ALPHA');
+        const betas = agents.filter(a => a.role === 'BETA');
+
+        const betaSpeed = 330;
+        const activeQuadrant = getQuadrantLabel(redTarget.x, redTarget.y);
+
+        if (shrinkFenceEnabled && elapsedTime > 1.8) {
+          fenceContractFactor = Math.min(0.42, (elapsedTime - 1.8) * 0.022);
+        } else {
+          fenceContractFactor = 0;
+        }
+
+        betas.forEach(beta => {
+          const cornerX = beta.assignedCorner.x + (BOARD_CENTER - beta.assignedCorner.x) * fenceContractFactor;
+          const cornerY = beta.assignedCorner.y + (BOARD_CENTER - beta.assignedCorner.y) * fenceContractFactor;
+
+          let targetX = cornerX;
+          let targetY = cornerY;
+          beta.inLMode = false;
+
+          if (beta.cornerReached && activeQuadrant === beta.assignedCorner.id) {
+            beta.inLMode = true;
+
+            const minX = Math.min(cornerX, BOARD_CENTER);
+            const maxX = Math.max(cornerX, BOARD_CENTER);
+            const minY = Math.min(cornerY, BOARD_CENTER);
+            const maxY = Math.max(cornerY, BOARD_CENTER);
+
+            const redCloserToVert = Math.abs(redTarget.x - cornerX) <= Math.abs(redTarget.y - cornerY);
+            const currentBetaSpeed = 165;
+            const step = currentBetaSpeed * effectiveDt;
+
+            if (redCloserToVert) {
+              if (Math.abs(beta.x - cornerX) > 0.5) {
+                const moveX = Math.sign(cornerX - beta.x) * Math.min(Math.abs(cornerX - beta.x), step);
+                beta.x += moveX;
+                beta.y = cornerY;
+              } else {
+                beta.x = cornerX;
+                const desiredY = clamp(redTarget.y, minY, maxY);
+                const moveY = Math.sign(desiredY - beta.y) * Math.min(Math.abs(desiredY - beta.y), step);
+                beta.y = clamp(beta.y + moveY, minY, maxY);
+              }
+            } else {
+              if (Math.abs(beta.y - cornerY) > 0.5) {
+                const moveY = Math.sign(cornerY - beta.y) * Math.min(Math.abs(cornerY - beta.y), step);
+                beta.y += moveY;
+                beta.x = cornerX;
+              } else {
+                beta.y = cornerY;
+                const desiredX = clamp(redTarget.x, minX, maxX);
+                const moveX = Math.sign(desiredX - beta.x) * Math.min(Math.abs(desiredX - beta.x), step);
+                beta.x = clamp(beta.x + moveX, minX, maxX);
+              }
+            }
+          } else {
+            const dx = targetX - beta.x;
+            const dy = targetY - beta.y;
+            const distTarget = Math.hypot(dx, dy);
+
+            if (distTarget > 1.5) {
+              const step = Math.min(distTarget, betaSpeed * effectiveDt);
+              beta.x += (dx / distTarget) * step;
+              beta.y += (dy / distTarget) * step;
+            } else {
+              beta.x = targetX;
+              beta.y = targetY;
+              beta.cornerReached = true;
+            }
+          }
+        });
+
+        // Movimiento del Punto Rojo (arranque muy lento desde el centro durante los primeros segundos)
+        const baseRedSpeed = 55;
+        const startRampDuration = 3.2; // Segundos que tarda en acelerar gradualmente desde el punto medio
+        const rampProgress = Math.min(1, elapsedTime / startRampDuration);
+        // Movimiento del Punto Rojo
+        const redSpeed = 55;
+        redTarget.wanderAngle += (Math.random() - 0.5) * 3.2 * effectiveDt;
+
+        let desiredVx = Math.cos(redTarget.wanderAngle) * redSpeed;
+        let desiredVy = Math.sin(redTarget.wanderAngle) * redSpeed;
+
+        if (alpha) {
+          const distToAlpha = dist(redTarget, alpha);
+          if (distToAlpha < 195 && distToAlpha > 1) {
+            const fleeStrength = (1 - distToAlpha / 195) * 40;
+            desiredVx += ((redTarget.x - alpha.x) / distToAlpha) * fleeStrength;
+            desiredVy += ((redTarget.y - alpha.y) / distToAlpha) * fleeStrength;
+          }
+        }
+
+        const currentSpeed = Math.hypot(desiredVx, desiredVy) || 1;
+        redTarget.vx = (desiredVx / currentSpeed) * redSpeed;
+        redTarget.vy = (desiredVy / currentSpeed) * redSpeed;
+
+        redTarget.x += redTarget.vx * effectiveDt;
+        redTarget.y += redTarget.vy * effectiveDt;
+
+        // Contención con el Cerco formado por los 4 puntos Beta
+        const orderedBetas = ['A', 'B', 'D', 'C']
+          .map(cornerId => betas.find(b => b.assignedCorner.id === cornerId))
+          .filter(Boolean);
+
+        if (orderedBetas.length === 4) {
+          const polyCenter = {
+            x: orderedBetas.reduce((acc, b) => acc + b.x, 0) / 4,
+            y: orderedBetas.reduce((acc, b) => acc + b.y, 0) / 4
+          };
+
+          for (let i = 0; i < 4; i++) {
+            const p1 = orderedBetas[i];
+            const p2 = orderedBetas[(i + 1) % 4];
+
+            const sx = p2.x - p1.x;
+            const sy = p2.y - p1.y;
+            const segLenSq = sx * sx + sy * sy || 1;
+
+            let nx = -sy;
+            let ny = sx;
+            const nLen = Math.hypot(nx, ny) || 1;
+            nx /= nLen;
+            ny /= nLen;
+
+            if ((polyCenter.x - p1.x) * nx + (polyCenter.y - p1.y) * ny < 0) {
+              nx = -nx;
+              ny = -ny;
+            }
+
+            const signedDist = (redTarget.x - p1.x) * nx + (redTarget.y - p1.y) * ny;
+            const barrierMargin = RED_RADIUS + 8;
+
+            if (signedDist < barrierMargin) {
+              const t = clamp(((redTarget.x - p1.x) * sx + (redTarget.y - p1.y) * sy) / segLenSq, 0, 1);
+              if (t >= 0 && t <= 1) {
+                const penetration = barrierMargin - signedDist;
+                redTarget.x += nx * penetration;
+                redTarget.y += ny * penetration;
+                redTarget.wanderAngle = Math.atan2(ny + (Math.random() - 0.5) * 0.8, nx + (Math.random() - 0.5) * 0.8);
+              }
+            }
+          }
+        }
+
+        // Colisión directa contra cada uno de los agentes Beta
+        let capturingBeta = null;
+        for (const beta of betas) {
+          const d = dist(redTarget, beta);
+          if (d <= RED_RADIUS + AGENT_RADIUS - 2) {
+            capturingBeta = beta;
+            break;
+          }
+        }
+
+        if (capturingBeta) {
+          handleCapture(capturingBeta);
+          return;
+        }
+
+        // Rebote en las paredes exteriores del tablero
+        const minBound = BOARD_MIN + RED_RADIUS + 4;
+        const maxBound = BOARD_MAX - RED_RADIUS - 4;
+
+        if (redTarget.x < minBound) {
+          redTarget.x = minBound;
+          redTarget.wanderAngle = Math.atan2(Math.sin(redTarget.wanderAngle), Math.abs(Math.cos(redTarget.wanderAngle)));
+        } else if (redTarget.x > maxBound) {
+          redTarget.x = maxBound;
+          redTarget.wanderAngle = Math.atan2(Math.sin(redTarget.wanderAngle), -Math.abs(Math.cos(redTarget.wanderAngle)));
+        }
+
+        if (redTarget.y < minBound) {
+          redTarget.y = minBound;
+          redTarget.wanderAngle = Math.atan2(Math.abs(Math.sin(redTarget.wanderAngle)), Math.cos(redTarget.wanderAngle));
+        } else if (redTarget.y > maxBound) {
+          redTarget.y = maxBound;
+          redTarget.wanderAngle = Math.atan2(-Math.abs(Math.sin(redTarget.wanderAngle)), Math.cos(redTarget.wanderAngle));
+        }
+
+        redTarget.trail.push({ x: redTarget.x, y: redTarget.y });
+        if (redTarget.trail.length > 22) {
+          redTarget.trail.shift();
+        }
+
+        // Persecución de Alpha (Punto Azul) hacia el Punto Rojo
+        if (alpha) {
+          const distanceNow = dist(alpha, redTarget);
+          const lookAhead = Math.min(0.35, distanceNow / 650);
+          const interceptX = clamp(redTarget.x + redTarget.vx * lookAhead, minBound, maxBound);
+          const interceptY = clamp(redTarget.y + redTarget.vy * lookAhead, minBound, maxBound);
+
+          const dx = interceptX - alpha.x;
+          const dy = interceptY - alpha.y;
+          const d = Math.hypot(dx, dy) || 1;
+
+          const alphaSpeed = 68;
+          alpha.vx = (dx / d) * alphaSpeed;
+          alpha.vy = (dy / d) * alphaSpeed;
+
+          alpha.x = clamp(alpha.x + alpha.vx * effectiveDt, minBound, maxBound);
+          alpha.y = clamp(alpha.y + alpha.vy * effectiveDt, minBound, maxBound);
+
+          if (dist(alpha, redTarget) <= RED_RADIUS + AGENT_RADIUS - 3) {
+            handleCapture(alpha);
+            return;
+          }
+        }
+
+        particles.forEach(p => {
+          p.radius += 75 * effectiveDt;
+          p.alpha -= 1.4 * effectiveDt;
+        });
+        particles = particles.filter(p => p.alpha > 0);
+      }
+
+      function handleCapture(captor) {
+        simState = 'CAPTURED';
+        const finalQuad = getQuadrantLabel(redTarget.x, redTarget.y);
+        const isBeta = captor && captor.role === 'BETA';
+
+        particles.push({
+          x: redTarget.x,
+          y: redTarget.y,
+          radius: 10,
+          maxRadius: 120,
+          alpha: 1,
+          color: isBeta ? '234, 179, 8' : '16, 185, 129'
+        });
+
+        const quadText = finalQuad === 'CENTRO' ? 'el Centro' : `el Cuadrante ${finalQuad}`;
+
+        if (isBeta) {
+          const cornerLabel = captor.assignedCorner ? ` (${captor.assignedCorner.id})` : '';
+          captureMessage.textContent = `El agente Beta${cornerLabel} atrapó al objetivo rojo en ${quadText}.`;
+        } else {
+          captureMessage.textContent = `El agente Alpha atrapó al objetivo rojo en ${quadText}.`;
+        }
+
+        btnStart.disabled = true;
+        btnStart.classList.add('opacity-40', 'cursor-not-allowed');
+        captureOverlay.classList.remove('hidden');
+      }
+
+      function render() {
+        const rect = canvas.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+          canvas.width = Math.round(rect.width * dpr);
+          canvas.height = Math.round(rect.height * dpr);
+        }
+
+        if (!mapReady) {
+          buildPlazaDeArmasMap();
+        }
+
+        ctx.save();
+        const scaleX = canvas.width / WORLD_SIZE;
+        const scaleY = canvas.height / WORLD_SIZE;
+        ctx.scale(scaleX, scaleY);
+
+        // 1. Fondo con el mapa de Plaza de Armas
+        ctx.drawImage(mapOffscreen, 0, 0, WORLD_SIZE, WORLD_SIZE);
+
+        // Capa blanca muy sutil para garantizar excelente contraste con los cuadrantes y puntos
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+        ctx.fillRect(0, 0, WORLD_SIZE, WORLD_SIZE);
+
+        const boardW = BOARD_MAX - BOARD_MIN;
+        const boardH = BOARD_MAX - BOARD_MIN;
+
+        // 2. Resaltado sutil del cuadrante donde se encuentra actualmente el punto rojo
+        if (simState !== 'IDLE') {
+          const q = getQuadrantLabel(redTarget.x, redTarget.y);
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.08)';
+          if (q === 'A') ctx.fillRect(BOARD_MIN, BOARD_MIN, boardW / 2, boardH / 2);
+          if (q === 'B') ctx.fillRect(BOARD_CENTER, BOARD_MIN, boardW / 2, boardH / 2);
+          if (q === 'C') ctx.fillRect(BOARD_MIN, BOARD_CENTER, boardW / 2, boardH / 2);
+          if (q === 'D') ctx.fillRect(BOARD_CENTER, BOARD_CENTER, boardW / 2, boardH / 2);
+        }
+
+        // 3. Letras grandes A, B, C, D centradas en cada cuadrante con halo suave para legibilidad sobre el mapa
+        ctx.font = '700 120px Inter, Arial, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        const qOffset = boardW / 4;
+        const quadLabels = [
+          { letter: 'A', x: BOARD_MIN + qOffset, y: BOARD_MIN + qOffset + 6 },
+          { letter: 'B', x: BOARD_CENTER + qOffset, y: BOARD_MIN + qOffset + 6 },
+          { letter: 'C', x: BOARD_MIN + qOffset, y: BOARD_CENTER + qOffset + 6 },
+          { letter: 'D', x: BOARD_CENTER + qOffset, y: BOARD_CENTER + qOffset + 6 }
+        ];
+
+        quadLabels.forEach(({ letter, x, y }) => {
+          ctx.lineWidth = 8;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+          ctx.strokeText(letter, x, y);
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+          ctx.fillText(letter, x, y);
+        });
+
+        // 4. Líneas divisoras de los cuadrantes (cruz central y marco exterior)
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+        ctx.lineWidth = 4;
+        ctx.strokeRect(BOARD_MIN, BOARD_MIN, boardW, boardH);
+        ctx.beginPath();
+        ctx.moveTo(BOARD_CENTER, BOARD_MIN);
+        ctx.lineTo(BOARD_CENTER, BOARD_MAX);
+        ctx.moveTo(BOARD_MIN, BOARD_CENTER);
+        ctx.lineTo(BOARD_MAX, BOARD_CENTER);
+        ctx.stroke();
+
+        // Etiqueta de referencia de punto de partida "Plaza de Armas" en estado inicial
+        if (simState === 'IDLE') {
+          ctx.save();
+          ctx.font = '700 15px Inter, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.lineWidth = 4;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+          ctx.strokeText('Inicio: Plaza de Armas', BOARD_CENTER, BOARD_CENTER - RED_RADIUS - 14);
+          ctx.fillStyle = '#b91c1c';
+          ctx.fillText('Inicio: Plaza de Armas', BOARD_CENTER, BOARD_CENTER - RED_RADIUS - 14);
+          ctx.restore();
+        }
+
+        // 5. Marcadores sutiles de destino en las 4 esquinas y guías en "L" cuando un Beta está activo
+        if (simState !== 'IDLE') {
+          const currentRedQuad = getQuadrantLabel(redTarget.x, redTarget.y);
+          CORNERS.forEach(corner => {
+            ctx.beginPath();
+            ctx.arc(corner.x, corner.y, 24, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(234, 179, 8, 0.35)';
+            ctx.lineWidth = 2.5;
+            ctx.setLineDash([5, 5]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            if (currentRedQuad === corner.id) {
+              const cx = corner.x + (BOARD_CENTER - corner.x) * fenceContractFactor;
+              const cy = corner.y + (BOARD_CENTER - corner.y) * fenceContractFactor;
+              ctx.beginPath();
+              ctx.moveTo(BOARD_CENTER, cy);
+              ctx.lineTo(cx, cy);
+              ctx.lineTo(cx, BOARD_CENTER);
+              ctx.strokeStyle = 'rgba(234, 179, 8, 0.65)';
+              ctx.lineWidth = 6;
+              ctx.lineCap = 'round';
+              ctx.lineJoin = 'round';
+              ctx.stroke();
+            }
+          });
+        }
+
+        // 6. Dibujar el Cerco entre los 4 puntos Beta (Amarillos)
+        const betas = agents.filter(a => a.role === 'BETA');
+        if (betas.length === 4) {
+          const orderedBetas = ['A', 'B', 'D', 'C']
+            .map(id => betas.find(b => b.assignedCorner.id === id))
+            .filter(Boolean);
+
+          if (orderedBetas.length === 4) {
+            ctx.beginPath();
+            ctx.moveTo(orderedBetas[0].x, orderedBetas[0].y);
+            for (let i = 1; i < 4; i++) {
+              ctx.lineTo(orderedBetas[i].x, orderedBetas[i].y);
+            }
+            ctx.closePath();
+
+            ctx.strokeStyle = 'rgba(234, 179, 8, 0.75)';
+            ctx.lineWidth = 4;
+            ctx.setLineDash([12, 8]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
+
+        // 7. Línea guía táctica de intercepción entre Alpha (Azul) y el Punto Rojo
+        const alpha = agents.find(a => a.role === 'ALPHA');
+        if (alpha && simState !== 'IDLE') {
+          ctx.beginPath();
+          ctx.moveTo(alpha.x, alpha.y);
+          ctx.lineTo(redTarget.x, redTarget.y);
+          ctx.strokeStyle = 'rgba(37, 99, 235, 0.25)';
+          ctx.lineWidth = 2.5;
+          ctx.setLineDash([6, 6]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // 8. Estela del movimiento aleatorio del Punto Rojo
+        if (redTarget.trail.length > 1) {
+          for (let i = 1; i < redTarget.trail.length; i++) {
+            const prev = redTarget.trail[i - 1];
+            const curr = redTarget.trail[i];
+            const ratio = i / redTarget.trail.length;
+            ctx.beginPath();
+            ctx.moveTo(prev.x, prev.y);
+            ctx.lineTo(curr.x, curr.y);
+            ctx.strokeStyle = `rgba(239, 68, 68, ${ratio * 0.32})`;
+            ctx.lineWidth = ratio * 8;
+            ctx.lineCap = 'round';
+            ctx.stroke();
+          }
+        }
+
+        // 9. Ondas / partículas de activación
+        particles.forEach(p => {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(${p.color}, ${Math.max(0, p.alpha)})`;
+          ctx.lineWidth = 3;
+          ctx.stroke();
+        });
+
+        // 10. Dibujar los 5 Agentes (Neutrales, Alpha Azul y Beta Amarillos)
+        agents.forEach(ag => {
+          ctx.save();
+
+          if (ag.role === 'NEUTRAL') {
+            ctx.beginPath();
+            ctx.arc(ag.x, ag.y, AGENT_RADIUS, 0, Math.PI * 2);
+            ctx.fillStyle = '#94a3b8';
+            ctx.fill();
+            ctx.lineWidth = 2.5;
+            ctx.strokeStyle = '#475569';
+            ctx.stroke();
+          } else if (ag.role === 'ALPHA') {
+            ctx.beginPath();
+            ctx.arc(ag.x, ag.y, AGENT_RADIUS + 7, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(37, 99, 235, 0.18)';
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(ag.x, ag.y, AGENT_RADIUS + 1, 0, Math.PI * 2);
+            ctx.fillStyle = '#002bff';
+            ctx.fill();
+            ctx.lineWidth = 2.5;
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke();
+
+            ctx.fillStyle = '#1e3a8a';
+            ctx.font = '700 16px Inter, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('ALPHA', ag.x, ag.y - AGENT_RADIUS - 11);
+          } else if (ag.role === 'BETA') {
+            ctx.beginPath();
+            ctx.arc(ag.x, ag.y, AGENT_RADIUS + 5, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(250, 204, 21, 0.25)';
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(ag.x, ag.y, AGENT_RADIUS, 0, Math.PI * 2);
+            ctx.fillStyle = '#fef001';
+            ctx.fill();
+            ctx.lineWidth = 2.5;
+            ctx.strokeStyle = '#ca8a04';
+            ctx.stroke();
+
+            ctx.fillStyle = '#854d0e';
+            ctx.font = '700 14px Inter, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('β', ag.x, ag.y + 0.5);
+          }
+
+          ctx.restore();
+        });
+
+        // 11. Dibujar el Punto Rojo
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(redTarget.x, redTarget.y, RED_RADIUS + 6, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.2)';
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(redTarget.x, redTarget.y, RED_RADIUS, 0, Math.PI * 2);
+        ctx.fillStyle = '#f81d08';
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.restore();
+      }
+
+      function gameLoop(timestamp) {
+        if (!lastTimestamp) lastTimestamp = timestamp;
+        const rawDt = (timestamp - lastTimestamp) / 1000;
+        lastTimestamp = timestamp;
+
+        const dt = Math.min(rawDt, 0.05);
+
+        updateSimulation(dt);
+        render();
+
+        animationFrameId = requestAnimationFrame(gameLoop);
+      }
+
+      btnStart.addEventListener('click', () => {
+        if (simState === 'IDLE') {
+          assignAlphaAndBetaRoles();
+          simState = 'RUNNING';
+          lastTimestamp = performance.now();
+          btnStart.disabled = true;
+          btnStart.classList.add('opacity-40', 'cursor-not-allowed');
+        }
+      });
+
+      btnReset.addEventListener('click', () => {
+        resetSimulation();
+      });
+
+      window.addEventListener('resize', () => {
+        render();
+      });
+
+      window.onload = function () {
+        resetSimulation();
+        animationFrameId = requestAnimationFrame(gameLoop);
+      };
+    })();
+  </script>
+</body>
+</html>
